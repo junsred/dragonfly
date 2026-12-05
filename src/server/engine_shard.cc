@@ -847,6 +847,18 @@ void EngineShard::RetireExpiredAndEvict() {
   size_t deleted_bytes = 0;
   size_t eviction_goal = GetFlag(FLAGS_enable_heartbeat_eviction) ? CalculateEvictionBytes() : 0;
 
+  // Enforce tracking_table_max_keys even when memory is fine. O(1) when already under.
+  db_slice.TrimTrackingTableToLimit();
+
+  // Drop client-tracking entries before data keys. Tracking of missing keys is not
+  // attached to a value, so data eviction cannot free it; left alone it can evict
+  // every key and still stay above maxmemory.
+  if (eviction_goal) {
+    size_t freed = db_slice.EvictTrackingTableForMemory(eviction_goal);
+    deleted_bytes += freed;
+    eviction_goal -= std::min(eviction_goal, freed);
+  }
+
   for (unsigned i = 0; i < db_slice.db_array_size(); ++i) {
     if (!db_slice.IsDbValid(i))
       continue;

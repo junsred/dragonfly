@@ -108,6 +108,11 @@ struct Metrics {
 
   size_t heap_used_bytes = 0;
   size_t small_string_bytes = 0;
+
+  // CLIENT TRACKING table, aggregated across shards.
+  size_t tracking_total_keys = 0;
+  size_t tracking_total_items = 0;
+  size_t tracking_used_bytes = 0;
   uint32_t traverse_ttl_per_sec = 0;
   uint32_t delete_ttl_per_sec = 0;
   uint64_t hoffman_encode_total = 0, hoffman_encode_success = 0;

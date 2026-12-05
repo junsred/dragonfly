@@ -6,6 +6,8 @@
 
 #include <absl/strings/match.h>
 
+#include <limits>
+
 #include "absl/strings/str_cat.h"
 #include "base/flags.h"
 #include "base/gtest.h"
@@ -633,6 +635,73 @@ TEST_F(ServerFamilyTest, ClientTrackingSelectDB) {
   pp_->AwaitFiberOnAll([](ProactorBase* pb) {});
   EXPECT_EQ(InvalidationMessagesLen("IO0"), 1);
   EXPECT_EQ(GetInvalidationMessage("IO0", 0).key, "C");
+}
+
+TEST_F(ServerFamilyTest, ClientTrackingTableCap) {
+  absl::FlagSaver saver;
+  constexpr unsigned kCap = 32;
+  SetTestFlag("tracking_table_max_keys", "32");
+
+  Run({"HELLO", "3"});
+  EXPECT_EQ(Run({"CLIENT", "TRACKING", "ON"}).GetString(), "OK");
+
+  for (unsigned i = 0; i < kCap * 8; ++i)
+    Run({"GET", absl::StrCat("miss:", i)});
+
+  Metrics capped = GetMetrics();
+  EXPECT_GT(capped.tracking_total_keys, 0u);
+  EXPECT_LE(capped.tracking_total_keys, kCap);
+  EXPECT_EQ(capped.tracking_total_keys, capped.tracking_total_items);
+  EXPECT_GT(capped.tracking_used_bytes, 0u);
+
+  for (unsigned i = kCap * 8; i < kCap * 16; ++i)
+    Run({"GET", absl::StrCat("miss:", i)});
+
+  Metrics still = GetMetrics();
+  EXPECT_EQ(still.tracking_total_keys, capped.tracking_total_keys);
+  EXPECT_GT(InvalidationMessagesLen("IO0"), 0u);
+
+  EXPECT_EQ(Run({"FLUSHALL"}).GetString(), "OK");
+  Metrics flushed = GetMetrics();
+  EXPECT_EQ(flushed.tracking_total_keys, 0u);
+  EXPECT_EQ(flushed.tracking_total_items, 0u);
+  EXPECT_EQ(flushed.tracking_used_bytes, 0u);
+
+  // INFO on the tracking connection is RESP3 after HELLO 3. Read it from a RESP2 connection.
+  EXPECT_THAT(Run("info", {"INFO", "MEMORY"}).GetString(),
+              AllOf(HasSubstr("tracking_total_keys:"), HasSubstr("tracking_total_items:"),
+                    HasSubstr("tracking_used_memory:")));
+}
+
+TEST_F(ServerFamilyTest, ClientTrackingEvictUnderMemoryPressure) {
+  Run({"SET", "keep", "v"});
+  Run({"HELLO", "3"});
+  EXPECT_EQ(Run({"CLIENT", "TRACKING", "ON"}).GetString(), "OK");
+
+  for (int i = 0; i < 200; ++i)
+    Run({"GET", absl::StrCat("miss:", i)});
+
+  Metrics before = GetMetrics();
+  ASSERT_GT(before.tracking_total_keys, 0u);
+  EXPECT_EQ(CheckedInt({"DBSIZE"}), 1);
+
+  uint64_t saved_limit = max_memory_limit.load();
+  max_memory_limit.store(1024);
+  for (unsigned i = 0; i < pp_->size(); ++i) {
+    pp_->at(i)->Await([] {
+      if (auto* shard = EngineShard::tlocal()) {
+        namespaces->GetDefaultNamespace()
+            .GetDbSlice(shard->shard_id())
+            .EvictTrackingTableForMemory(std::numeric_limits<size_t>::max());
+      }
+    });
+  }
+  max_memory_limit.store(saved_limit);
+
+  Metrics after = GetMetrics();
+  EXPECT_LT(after.tracking_total_keys, before.tracking_total_keys);
+  EXPECT_EQ(CheckedInt({"DBSIZE"}), 1);
+  EXPECT_EQ(Run({"GET", "keep"}).GetString(), "v");
 }
 
 TEST_F(ServerFamilyTest, ClientTrackingNonTransactionalBug) {

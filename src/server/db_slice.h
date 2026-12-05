@@ -211,6 +211,11 @@ class DbSlice {
     std::vector<DbStats> db_stats;
     SliceEvents events;
     size_t small_string_bytes = 0;
+
+    // Client-tracking table (CLIENT TRACKING), summed by the caller across shards.
+    size_t tracking_keys = 0;
+    size_t tracking_items = 0;
+    size_t tracking_bytes = 0;
   };
 
   using Context = DbContext;
@@ -442,6 +447,16 @@ class DbSlice {
                                                             size_t starting_segment_id,
                                                             size_t increase_goal_bytes);
 
+  // Invalidates and drops client-tracking entries while this shard is over the memory
+  // limit. Only entries above the per-shard tracking budget are removed, so a full
+  // tracking table cannot force eviction of every data key. Returns an estimate of
+  // bytes that will be released once the queued invalidations are sent.
+  size_t EvictTrackingTableForMemory(size_t goal_bytes);
+
+  // Invalidates and drops entries until this shard is within its share of
+  // tracking_table_max_keys. At most a few thousand entries per call.
+  void TrimTrackingTableToLimit();
+
   int32_t GetNextSegmentForEviction(int32_t segment_id, DbIndex db_ind) const;
 
   const DbTableArray& databases() const {
@@ -495,10 +510,10 @@ class DbSlice {
     expire_allowed_ = is_allowed;
   }
 
-  // Track keys for the client represented by the the weak reference to its connection.
-  void TrackKey(const facade::ConnectionRef& conn_ref, std::string_view key) {
-    client_tracking_map_[key].insert(conn_ref);
-  }
+  // Track keys for the client represented by the weak reference to its connection.
+  // Enforces tracking_table_max_keys (Redis tracking-table-max-keys): when the
+  // per-shard share of that cap is exceeded, older entries are invalidated and dropped.
+  void TrackKey(const facade::ConnectionRef& conn_ref, std::string_view key);
 
   // Does not check for non supported events. Callers must parse the string and reject it
   // if it's not empty and not EX.
@@ -561,6 +576,14 @@ class DbSlice {
   void QueueInvalidationTrackingMessageAtomic(std::string_view key);
   void SendQueuedInvalidationMessages();
   void SendQueuedInvalidationMessagesAsync();
+
+  // Per-shard share of --tracking_table_max_keys. SIZE_MAX means unlimited.
+  size_t TrackingShardLimit() const;
+
+  // Invalidates and erases one arbitrary tracking entry. Returns false if the map is empty.
+  bool DropOneTrackingEntry();
+
+  void ClearClientTrackingMap();
 
   void CreateDb(DbIndex index);
 
@@ -674,6 +697,42 @@ class DbSlice {
       absl::flat_hash_map<std::string, ConnectionHashSet,
                           absl::container_internal::hash_default_hash<std::string>,
                           absl::container_internal::hash_default_eq<std::string>, AllocatorType>;
+
+  // Forwards to the shard heap and counts bytes so tracking memory can be capped and reported.
+  class TrackingMemoryResource final : public PMR_NS::memory_resource {
+   public:
+    explicit TrackingMemoryResource(PMR_NS::memory_resource* upstream) : upstream_(upstream) {
+    }
+
+    size_t used() const {
+      return used_;
+    }
+
+   private:
+    void* do_allocate(std::size_t bytes, std::size_t alignment) final {
+      void* ptr = upstream_->allocate(bytes, alignment);
+      used_ += bytes;
+      return ptr;
+    }
+
+    void do_deallocate(void* ptr, std::size_t bytes, std::size_t alignment) final {
+      upstream_->deallocate(ptr, bytes, alignment);
+      used_ -= bytes;
+    }
+
+    bool do_is_equal(const PMR_NS::memory_resource& other) const noexcept final {
+      return this == &other;
+    }
+
+    PMR_NS::memory_resource* upstream_;
+    size_t used_ = 0;
+  };
+
+  TrackingMemoryResource tracking_mr_;
+
+  // Sum of connection-set sizes in client_tracking_map_ (not pending invalidations).
+  size_t tracking_items_ = 0;
+
   TrackingMap client_tracking_map_, pending_send_map_;
 
   void SendQueuedInvalidationMessagesCb(const TrackingMap& track_map, unsigned idx) const;
