@@ -1753,9 +1753,14 @@ bool DbSlice::DropOneTrackingEntry() {
   return QueueInvalidationTrackingMessageAtomic(key);
 }
 
-void DbSlice::ShrinkTrackingTable() {
-  // rehash(0) allocates a table sized for the keys that remain and frees the old one.
-  // erase() does not. Iterators do not survive it.
+void DbSlice::MaybeShrinkTrackingTable() {
+  // rehash(0) always rebuilds, even when the table is already tight. At the cap every
+  // tracked read drops one entry, so rebuilding there moves the whole shard table and
+  // the next insert grows it again. Rebuild only once most slots are empty.
+  const size_t cap = client_tracking_map_.capacity();
+  if (cap == 0 || client_tracking_map_.size() >= cap / 4)
+    return;
+
   client_tracking_map_.rehash(0);
   tracking_drop_it_ = client_tracking_map_.end();
 }
@@ -1785,31 +1790,34 @@ void DbSlice::TrackKey(const facade::ConnectionRef& conn_ref, std::string_view k
   if (limit == 0)
     return;
 
-  // Redis never refuses a tracked read. Evict other entries until this one fits,
-  // including when the limit was just lowered and the table is far over it.
-  bool dropped = false;
+  // Redis never refuses a tracked read, and it also bounds the work of one call.
+  // Drop a few entries, then insert even if the table is still over the cap.
+  // The heartbeat finishes the trim. Dropping a million entries here, inside a
+  // fiber-atomic section, would stall the shard when the limit is lowered.
+  constexpr size_t kMaxDropsPerTrack = 32;
   {
     FiberAtomicGuard guard;
-    while (client_tracking_map_.size() >= limit) {
+    size_t dropped = 0;
+    while (dropped < kMaxDropsPerTrack && client_tracking_map_.size() >= limit) {
       if (!DropOneTrackingEntry())
         break;
-      dropped = true;
+      ++dropped;
     }
 
     // One extra victim while this shard is already over its memory budget, then still track.
-    if (memory_budget_ < 0 && !client_tracking_map_.empty())
-      dropped |= DropOneTrackingEntry();
-
-    if (dropped)
-      ShrinkTrackingTable();
+    if (dropped < kMaxDropsPerTrack && memory_budget_ < 0 && !client_tracking_map_.empty())
+      DropOneTrackingEntry();
   }
 
-  if (client_tracking_map_.size() >= limit)
-    return;
-
+  const size_t cap_before = client_tracking_map_.capacity();
   auto [it, inserted] = client_tracking_map_.try_emplace(key);
   if (inserted)
     tracking_string_heap_ += StdStringHeapBytes(it->first);
+
+  // Growth reallocates the slot array. Do not read tracking_drop_it_ first.
+  if (client_tracking_map_.capacity() != cap_before)
+    tracking_drop_it_ = client_tracking_map_.end();
+
   if (it->second.insert(conn_ref).second)
     ++tracking_items_;
 }
@@ -1828,7 +1836,7 @@ void DbSlice::TrimTrackingTableToLimit() {
 
     // Same section as the drops. rehash invalidates the cursor another fiber may hold.
     if (dropped)
-      ShrinkTrackingTable();
+      MaybeShrinkTrackingTable();
   }
   if (dropped)
     SendQueuedInvalidationMessagesAsync();
@@ -1873,7 +1881,7 @@ size_t DbSlice::EvictTrackingTableForMemory(size_t goal_bytes) {
     while (dropped < need && DropOneTrackingEntry())
       ++dropped;
     if (dropped)
-      ShrinkTrackingTable();
+      MaybeShrinkTrackingTable();
   }
 
   if (dropped == 0)

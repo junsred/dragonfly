@@ -693,7 +693,8 @@ TEST_F(ServerFamilyTest, ClientTrackingLoweredCapStillTracks) {
   for (int i = 0; i < 200; ++i)
     Run({"GET", absl::StrCat("miss:", i)});
 
-  // Far more than 32 over the new cap. The read must still be tracked.
+  // Far more than one read will drop. The new key is still tracked. The heartbeat
+  // trims the rest, so this command does not walk the whole table.
   SetTestFlag("tracking_table_max_keys", "8");
   EXPECT_THAT(Run({"GET", "fresh-key"}), ArgType(RespExpr::NIL));
 

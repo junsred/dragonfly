@@ -455,7 +455,7 @@ class DbSlice {
   // limit. Only entries above the per-shard tracking budget are removed, so a full
   // tracking table cannot force eviction of every data key. Returns bytes the tracking
   // allocator actually released. Erase does not shrink the map, so this is measured
-  // after a rehash and is not guessed from the old capacity.
+  // after the call and is not guessed from the old capacity.
   size_t EvictTrackingTableForMemory(size_t goal_bytes);
 
   // Dispatches queued tracking invalidations without waiting. Active expiry uses this so
@@ -597,8 +597,8 @@ class DbSlice {
   // Returns false if the map is empty.
   bool DropOneTrackingEntry();
 
-  // rehash(0) releases slots erase keeps. Resets the drop cursor; rehash invalidates it.
-  void ShrinkTrackingTable();
+  // rehash(0) always rebuilds the table. Only do that once most slots are empty.
+  void MaybeShrinkTrackingTable();
 
   static size_t StdStringHeapBytes(const std::string& s);
 
@@ -760,6 +760,8 @@ class DbSlice {
 
   // Next victim for DropOneTrackingEntry. end() means "start a pass at begin()".
   // Advanced before its element is erased, which is the only iterator erase invalidates.
+  // Growth reallocates the slot array, so any insert that changes capacity() sets this
+  // back to end() without reading it.
   TrackingMap::iterator tracking_drop_it_;
 
   // CLIENT TRACKING NOLOOP: this client is not told about changes its own command made.
