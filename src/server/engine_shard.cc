@@ -906,6 +906,9 @@ void EngineShard::RetireExpiredAndEvict() {
     }
   }
 
+  // Without this, invalidations of keys expired by the heartbeat wait for a later command.
+  db_slice.SendQueuedInvalidationMessagesAsync();
+
   // Track deleted bytes only if we expect to lower memory
   if (eviction_state_.track_deleted_bytes) {
     eviction_state_.deleted_bytes_at_prev_eviction = deleted_bytes;

@@ -32,6 +32,7 @@ extern "C" {
 #include "server/server_state.h"
 #include "server/tiered_storage.h"
 #include "strings/human_readable.h"
+#include "util/fibers/detail/fiber_interface.h"
 #include "util/fibers/fibers.h"
 #include "util/fibers/stacktrace.h"
 
@@ -442,7 +443,8 @@ DbSlice::DbSlice(uint32_t index, bool cache_mode, EngineShard* owner)
       cache_mode_(cache_mode),
       owner_(owner),
       tracking_mr_(owner->memory_resource()),
-      client_tracking_map_(&tracking_mr_) {
+      client_tracking_map_(&tracking_mr_),
+      tracking_drop_it_(client_tracking_map_.end()) {
   db_arr_.emplace_back();
   CreateDb(0);
   std::string keyspace_events = GetFlag(FLAGS_notify_keyspace_events);
@@ -488,7 +490,7 @@ auto DbSlice::GetStats() const -> Stats {
   s.events.huff_encode_success = co_stats.huff_encode_success;
   s.tracking_keys = client_tracking_map_.size();
   s.tracking_items = tracking_items_;
-  s.tracking_bytes = tracking_mr_.used();
+  s.tracking_bytes = tracking_mr_.used() + tracking_string_heap_;
 
   return s;
 }
@@ -1728,21 +1730,46 @@ size_t DbSlice::TrackingShardLimit() const {
   return base;
 }
 
-bool DbSlice::DropOneTrackingEntry() {
-  if (client_tracking_map_.empty())
-    return false;
+size_t DbSlice::StdStringHeapBytes(const std::string& s) {
+  // libstdc++ keeps up to 15 characters in the string object. Longer keys allocate
+  // capacity + 1 on the heap, outside tracking_mr_.
+  return s.capacity() > 15 ? s.capacity() + 1 : 0;
+}
 
-  // Arbitrary victim. Clients tracking it are invalidated so they cannot keep a stale entry.
-  auto it = client_tracking_map_.begin();
-  string key = it->first;
-  QueueInvalidationTrackingMessageAtomic(key);
-  return true;
+bool DbSlice::DropOneTrackingEntry() {
+  FiberAtomicGuard guard;
+  if (client_tracking_map_.empty()) {
+    tracking_drop_it_ = client_tracking_map_.end();
+    return false;
+  }
+
+  // begin() scans from the first slot. Erasing that slot every time leaves a longer
+  // empty run at the front, so the next begin() walks further and a 4096-entry
+  // heartbeat becomes quadratic. Continue from the previous victim instead.
+  if (tracking_drop_it_ == client_tracking_map_.end())
+    tracking_drop_it_ = client_tracking_map_.begin();
+
+  string key = tracking_drop_it_->first;
+  return QueueInvalidationTrackingMessageAtomic(key);
+}
+
+void DbSlice::ShrinkTrackingTable() {
+  // rehash(0) allocates a table sized for the keys that remain and frees the old one.
+  // erase() does not. Iterators do not survive it.
+  client_tracking_map_.rehash(0);
+  tracking_drop_it_ = client_tracking_map_.end();
 }
 
 void DbSlice::ClearClientTrackingMap() {
+  for (const auto& entry : client_tracking_map_) {
+    size_t heap = StdStringHeapBytes(entry.first);
+    DCHECK_GE(tracking_string_heap_, heap);
+    tracking_string_heap_ -= heap;
+  }
   tracking_items_ = 0;
   TrackingMap empty{&tracking_mr_};
   client_tracking_map_.swap(empty);
+  tracking_drop_it_ = client_tracking_map_.end();
 }
 
 void DbSlice::TrackKey(const facade::ConnectionRef& conn_ref, std::string_view key) {
@@ -1754,27 +1781,36 @@ void DbSlice::TrackKey(const facade::ConnectionRef& conn_ref, std::string_view k
 
   const size_t limit = TrackingShardLimit();
 
-  // Make one slot for this key. If the table is far over the cap (the limit was
-  // lowered), drop a small batch and refuse the insert until the heartbeat catches up,
-  // so one command cannot walk a million entries.
-  constexpr size_t kMaxDropsPerTrack = 32;
-  size_t dropped = 0;
-  while (client_tracking_map_.size() >= limit && dropped < kMaxDropsPerTrack) {
-    if (!DropOneTrackingEntry())
-      return;
-    ++dropped;
-  }
+  // This shard was given none of the global cap.
+  if (limit == 0)
+    return;
 
-  // Stop the table from growing once this shard is already over its memory budget.
-  // Heartbeat eviction shrinks it further; this only keeps a burst of misses from
-  // pushing used_memory up while eviction is already running.
-  if (memory_budget_ < 0)
-    DropOneTrackingEntry();
+  // Redis never refuses a tracked read. Evict other entries until this one fits,
+  // including when the limit was just lowered and the table is far over it.
+  bool dropped = false;
+  {
+    FiberAtomicGuard guard;
+    while (client_tracking_map_.size() >= limit) {
+      if (!DropOneTrackingEntry())
+        break;
+      dropped = true;
+    }
+
+    // One extra victim while this shard is already over its memory budget, then still track.
+    if (memory_budget_ < 0 && !client_tracking_map_.empty())
+      dropped |= DropOneTrackingEntry();
+
+    if (dropped)
+      ShrinkTrackingTable();
+  }
 
   if (client_tracking_map_.size() >= limit)
     return;
 
-  if (client_tracking_map_[key].insert(conn_ref).second)
+  auto [it, inserted] = client_tracking_map_.try_emplace(key);
+  if (inserted)
+    tracking_string_heap_ += StdStringHeapBytes(it->first);
+  if (it->second.insert(conn_ref).second)
     ++tracking_items_;
 }
 
@@ -1789,6 +1825,10 @@ void DbSlice::TrimTrackingTableToLimit() {
         break;
       ++dropped;
     }
+
+    // Same section as the drops. rehash invalidates the cursor another fiber may hold.
+    if (dropped)
+      ShrinkTrackingTable();
   }
   if (dropped)
     SendQueuedInvalidationMessagesAsync();
@@ -1806,14 +1846,19 @@ size_t DbSlice::EvictTrackingTableForMemory(size_t goal_bytes) {
   const double ratio = GetFlag(FLAGS_eviction_memory_budget_threshold);
   const size_t budget =
       static_cast<size_t>(static_cast<double>(limit) * std::max(0.0, ratio)) / shards;
-  const size_t used = tracking_mr_.used();
+  const size_t used = tracking_mr_.used() + tracking_string_heap_;
   if (used <= budget)
     return 0;
 
   const size_t excess = used - budget;
   const size_t to_free = std::min(goal_bytes, excess);
+
+  // Charge each entry its key heap plus a slot, not capacity/size. Capacity stays
+  // after erase, so that ratio pretends every drop frees a share of the whole array.
   const size_t keys = client_tracking_map_.size();
-  const size_t avg = std::max<size_t>(1, used / std::max<size_t>(1, keys));
+  const size_t slot = sizeof(std::pair<std::string, ConnectionHashSet>);
+  const size_t logical = tracking_string_heap_ + keys * slot;
+  const size_t avg = std::max<size_t>(1, logical / std::max<size_t>(1, keys));
 
   // Large enough to reclaim hundreds of MB within a few heartbeats, small enough
   // to not stall the shard. Data eviction is capped much lower because it is costlier.
@@ -1821,38 +1866,62 @@ size_t DbSlice::EvictTrackingTableForMemory(size_t goal_bytes) {
   size_t need = (to_free + avg - 1) / avg;
   need = std::min(need, kMaxPerHeartbeat);
 
+  const size_t bytes_before = tracking_mr_.used();
   size_t dropped = 0;
   {
     FiberAtomicGuard guard;
     while (dropped < need && DropOneTrackingEntry())
       ++dropped;
+    if (dropped)
+      ShrinkTrackingTable();
   }
 
   if (dropped == 0)
     return 0;
 
-  // Frees the moved entries once the brief task finishes. Async so heartbeats on
-  // every shard can run this without waiting on each other.
-  SendQueuedInvalidationMessagesAsync();
+  const size_t bytes_after = tracking_mr_.used();
+  const size_t released = bytes_before > bytes_after ? bytes_before - bytes_after : 0;
 
-  size_t estimated = dropped > std::numeric_limits<size_t>::max() / avg
-                         ? std::numeric_limits<size_t>::max()
-                         : dropped * avg;
-  return std::min(to_free, estimated);
+  // Frees the moved entries once the brief task finishes. Async so heartbeats on
+  // every shard can run this without waiting on each other. Those bytes are not
+  // included above: the sets are still allocated until the task runs.
+  SendQueuedInvalidationMessagesAsync();
+  return released;
 }
 
-void DbSlice::QueueInvalidationTrackingMessageAtomic(std::string_view key) {
+bool DbSlice::QueueInvalidationTrackingMessageAtomic(std::string_view key) {
   FiberAtomicGuard guard;
   auto it = client_tracking_map_.find(key);
   if (it == client_tracking_map_.end()) {
-    return;
+    return false;
   }
+
+  // Increment first. erase invalidates only this iterator.
+  if (it == tracking_drop_it_)
+    ++tracking_drop_it_;
+
+  size_t heap = StdStringHeapBytes(it->first);
+  DCHECK_GE(tracking_string_heap_, heap);
+  tracking_string_heap_ -= heap;
 
   DCHECK_GE(tracking_items_, it->second.size());
   tracking_items_ -= it->second.size();
 
   ConnectionHashSet moved_set = std::move(it->second);
   client_tracking_map_.erase(it);
+
+  // The writer stops tracking the key as well; it just gets no message. Other fibers may
+  // change keys while its command is suspended, so only its own fiber counts.
+  if (tracking_noloop_client_ != 0 && util::fb2::detail::FiberActive() == tracking_noloop_fiber_) {
+    for (auto ref_it = moved_set.begin(); ref_it != moved_set.end();) {
+      if (ref_it->GetClientId() == tracking_noloop_client_)
+        moved_set.erase(ref_it++);
+      else
+        ++ref_it;
+    }
+    if (moved_set.empty())
+      return true;
+  }
 
   auto [pend_it, inserted] = pending_send_map_.emplace(key, std::move(moved_set));
   if (!inserted) {
@@ -1861,6 +1930,12 @@ void DbSlice::QueueInvalidationTrackingMessageAtomic(std::string_view key) {
       client_set.insert(weak_ref);
     }
   }
+  return true;
+}
+
+void DbSlice::SetTrackingNoLoopClient(uint32_t client_id) {
+  tracking_noloop_client_ = client_id;
+  tracking_noloop_fiber_ = client_id == 0 ? nullptr : util::fb2::detail::FiberActive();
 }
 
 void DbSlice::SendQueuedInvalidationMessagesCb(const TrackingMap& track_map,

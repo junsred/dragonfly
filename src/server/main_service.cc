@@ -814,7 +814,14 @@ void TrackIfNeeded(CommandContext* cmd_cntx) {
     // we will end up triggerring the callback on the following commands. To avoid this
     // we reset it.
     tx->SetTrackingCallback({});
-    if (cmd_cntx->cid()->IsReadOnly() && info.ShouldTrackKeys()) {
+    tx->SetTrackingNoLoopClient(info.IsNoLoop() ? cntx->conn()->GetClientId() : 0);
+
+    // A read-only script tracks the keys its commands read, not the script text.
+    // Tracking the script itself crashes debug builds.
+    const CommandId* cid = cmd_cntx->cid();
+    auto multi = cid->MultiControlKind();
+    bool is_eval = multi.has_value() && *multi == CO::MultiControlKind::EVAL;
+    if (cid->IsReadOnly() && !is_eval && info.ShouldTrackKeys()) {
       auto conn = cntx->conn()->Borrow();
       tx->SetTrackingCallback([conn](Transaction* trans) {
         auto* shard = EngineShard::tlocal();

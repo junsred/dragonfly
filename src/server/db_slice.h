@@ -21,6 +21,10 @@
 #include "util/fibers/fibers.h"
 #include "util/fibers/synchronization.h"
 
+namespace util::fb2::detail {
+class FiberInterface;
+}
+
 namespace dfly {
 
 namespace cluster {
@@ -449,9 +453,17 @@ class DbSlice {
 
   // Invalidates and drops client-tracking entries while this shard is over the memory
   // limit. Only entries above the per-shard tracking budget are removed, so a full
-  // tracking table cannot force eviction of every data key. Returns an estimate of
-  // bytes that will be released once the queued invalidations are sent.
+  // tracking table cannot force eviction of every data key. Returns bytes the tracking
+  // allocator actually released. Erase does not shrink the map, so this is measured
+  // after a rehash and is not guessed from the old capacity.
   size_t EvictTrackingTableForMemory(size_t goal_bytes);
+
+  // Dispatches queued tracking invalidations without waiting. Active expiry uses this so
+  // clients hear about expired keys without a later command on the shard.
+  void SendQueuedInvalidationMessagesAsync();
+
+  // While a CLIENT TRACKING NOLOOP client runs a command, its own changes do not notify it.
+  void SetTrackingNoLoopClient(uint32_t client_id);
 
   // Invalidates and drops entries until this shard is within its share of
   // tracking_table_max_keys. At most a few thousand entries per call.
@@ -573,15 +585,22 @@ class DbSlice {
   void PerformDeletionAtomic(const Iterator& del_it, DbTable* table, bool async = false);
 
   // Queues invalidation message to the clients that are tracking the change to a key.
-  void QueueInvalidationTrackingMessageAtomic(std::string_view key);
+  // Returns false if the key was not tracked.
+  bool QueueInvalidationTrackingMessageAtomic(std::string_view key);
   void SendQueuedInvalidationMessages();
-  void SendQueuedInvalidationMessagesAsync();
 
-  // Per-shard share of --tracking_table_max_keys. SIZE_MAX means unlimited.
+  // Per-shard share of --tracking_table_max_keys. SIZE_MAX means unlimited. A zero share
+  // means this shard tracks nothing.
   size_t TrackingShardLimit() const;
 
-  // Invalidates and erases one arbitrary tracking entry. Returns false if the map is empty.
+  // Invalidates and erases one tracking entry, continuing from the previous victim.
+  // Returns false if the map is empty.
   bool DropOneTrackingEntry();
+
+  // rehash(0) releases slots erase keeps. Resets the drop cursor; rehash invalidates it.
+  void ShrinkTrackingTable();
+
+  static size_t StdStringHeapBytes(const std::string& s);
 
   void ClearClientTrackingMap();
 
@@ -733,7 +752,19 @@ class DbSlice {
   // Sum of connection-set sizes in client_tracking_map_ (not pending invalidations).
   size_t tracking_items_ = 0;
 
+  // Heap bytes of std::string keys longer than the 15-byte SSO buffer. Those allocations
+  // do not go through tracking_mr_.
+  size_t tracking_string_heap_ = 0;
+
   TrackingMap client_tracking_map_, pending_send_map_;
+
+  // Next victim for DropOneTrackingEntry. end() means "start a pass at begin()".
+  // Advanced before its element is erased, which is the only iterator erase invalidates.
+  TrackingMap::iterator tracking_drop_it_;
+
+  // CLIENT TRACKING NOLOOP: this client is not told about changes its own command made.
+  uint32_t tracking_noloop_client_ = 0;
+  util::fb2::detail::FiberInterface* tracking_noloop_fiber_ = nullptr;
 
   void SendQueuedInvalidationMessagesCb(const TrackingMap& track_map, unsigned idx) const;
 

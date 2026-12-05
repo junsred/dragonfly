@@ -645,6 +645,9 @@ bool Transaction::RunInShard(EngineShard* shard, bool allow_q_removal) {
 void Transaction::RunCallback(EngineShard* shard) {
   DCHECK_EQ(shard, EngineShard::tlocal());
 
+  auto& db_slice = GetDbSlice(shard->shard_id());
+  db_slice.SetTrackingNoLoopClient(tracking_noloop_client_);
+
   RunnableResult result;
   try {
     result = (*cb_ptr_)(this, shard);
@@ -669,7 +672,7 @@ void Transaction::RunCallback(EngineShard* shard) {
     LOG(FATAL) << "Unexpected exception " << e.what();
   }
 
-  auto& db_slice = GetDbSlice(shard->shard_id());
+  db_slice.SetTrackingNoLoopClient(0);
   db_slice.OnCbFinishBlocking();
 
   // Handle result flags to alter behaviour.

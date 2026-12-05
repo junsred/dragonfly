@@ -242,6 +242,10 @@ struct ConnectionState {
       noloop_ = noloop;
     }
 
+    bool IsNoLoop() const {
+      return noloop_;
+    }
+
     // Check if the keys should be tracked. Result adheres to the state machine described above.
     bool ShouldTrackKeys() const;
 
