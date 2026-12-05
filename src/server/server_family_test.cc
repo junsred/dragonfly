@@ -625,6 +625,21 @@ TEST_F(ServerFamilyTest, ClientTrackingExpireKey) {
   EXPECT_EQ(GetInvalidationMessage("IO0", 0).key, "C");
 }
 
+// Expiry deletes through a key view that points into the entry. The invalidation must be queued
+// before Erase, or the lookup reads freed memory and the tracking entry is left behind.
+TEST_F(ServerFamilyTest, ClientTrackingExpiredKey) {
+  Run({"HELLO", "3"});
+  Run({"CLIENT", "TRACKING", "ON"});
+
+  Run({"SET", "FOO", "10", "PX", "10"});
+  Run({"GET", "FOO"});
+  AdvanceTime(20);
+
+  EXPECT_THAT(Run({"GET", "FOO"}), ArgType(RespExpr::NIL));
+  ASSERT_EQ(InvalidationMessagesLen("IO0"), 1);
+  EXPECT_EQ(GetInvalidationMessage("IO0", 0).key, "FOO");
+}
+
 TEST_F(ServerFamilyTest, ClientTrackingSelectDB) {
   Run({"HELLO", "3"});
   Run({"CLIENT", "TRACKING", "ON"});
