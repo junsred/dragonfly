@@ -2,6 +2,10 @@ name: Publish v1.39.1 GHCR
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/publish-v1391-source
 
 env:
   # Fixed tracking-table commit. The git tag v1.39.1 still points at the
