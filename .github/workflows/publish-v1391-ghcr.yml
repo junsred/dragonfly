@@ -3,6 +3,11 @@ name: Publish v1.39.1 GHCR
 on:
   workflow_dispatch:
 
+env:
+  # Fixed tracking-table commit. The git tag v1.39.1 still points at the
+  # earlier cap commit; moving it would start release.yml.
+  SOURCE_SHA: bcab25e4fc4194b079036d4186d9114b0d5b23c1
+
 jobs:
   build:
     name: Release build
@@ -17,20 +22,19 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Checkout v1.39.1
+      - name: Checkout the fixed commit
         uses: actions/checkout@v4
         with:
-          ref: v1.39.1
+          ref: ${{ env.SOURCE_SHA }}
           submodules: recursive
           fetch-depth: 0
-          fetch-tags: true
 
       - name: Build release package
         shell: bash
         run: |
           set -euo pipefail
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git fetch origin tag v1.39.1 --force
+          git tag -f v1.39.1
           git describe --tags --exact-match HEAD
           ./tools/release.sh
           chmod +x build-release/dragonfly-x86_64
@@ -56,7 +60,7 @@ jobs:
       - name: Checkout packaging files
         uses: actions/checkout@v4
         with:
-          ref: v1.39.1
+          ref: ${{ env.SOURCE_SHA }}
 
       - name: Download binary
         uses: actions/download-artifact@v4
@@ -95,6 +99,17 @@ jobs:
           tags: |
             ghcr.io/junsred/dragonfly:v1.39.1
             ghcr.io/junsred/dragonfly:1.39.1
+
+      - name: Make the package public
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # The cache cluster pulls public GHCR images and has no imagePullSecrets.
+          gh api --method PUT \
+            -H "Accept: application/vnd.github+json" \
+            /user/packages/container/dragonfly/visibility \
+            -f visibility=public
 
       - name: Record digest
         run: |
