@@ -819,11 +819,9 @@ TEST_F(ServerFamilyTest, ClientTrackingEvictUnderMemoryPressure) {
   EXPECT_EQ(CheckedInt({"DBSIZE"}), 1);
   EXPECT_EQ(Run({"GET", "keep"}).GetString(), "v");
 
-  // The old estimate (dropped * average capacity) counted bytes erase does not release.
-  if (after.tracking_used_bytes < before.tracking_used_bytes)
-    EXPECT_LE(freed.load(), before.tracking_used_bytes - after.tracking_used_bytes);
-  else
-    EXPECT_EQ(freed.load(), 0u);
+  // Key heaps and connection sets, not a share of the slot array that erase keeps.
+  EXPECT_GT(freed.load(), 0u);
+  EXPECT_LE(freed.load(), before.tracking_used_bytes);
 }
 
 TEST_F(ServerFamilyTest, ClientTrackingNonTransactionalBug) {

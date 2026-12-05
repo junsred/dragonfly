@@ -453,9 +453,9 @@ class DbSlice {
 
   // Invalidates and drops client-tracking entries while this shard is over the memory
   // limit. Only entries above the per-shard tracking budget are removed, so a full
-  // tracking table cannot force eviction of every data key. Returns bytes the tracking
-  // allocator actually released. Erase does not shrink the map, so this is measured
-  // after the call and is not guessed from the old capacity.
+  // tracking table cannot force eviction of every data key. Returns an estimate of the
+  // key-string heap and connection-set bytes just dropped, plus any slot-array bytes a
+  // shrink actually released. The slot array itself is not counted until it is freed.
   size_t EvictTrackingTableForMemory(size_t goal_bytes);
 
   // Dispatches queued tracking invalidations without waiting. Active expiry uses this so
@@ -594,8 +594,9 @@ class DbSlice {
   size_t TrackingShardLimit() const;
 
   // Invalidates and erases one tracking entry, continuing from the previous victim.
-  // Returns false if the map is empty.
-  bool DropOneTrackingEntry();
+  // Returns false if the map is empty. When freed_estimate is set, adds the key's
+  // string heap and the connection set's own array. Not the parent table's slots.
+  bool DropOneTrackingEntry(size_t* freed_estimate = nullptr);
 
   // rehash(0) always rebuilds the table. Only do that once most slots are empty.
   void MaybeShrinkTrackingTable();
@@ -758,11 +759,10 @@ class DbSlice {
 
   TrackingMap client_tracking_map_, pending_send_map_;
 
-  // Next victim for DropOneTrackingEntry. end() means "start a pass at begin()".
-  // Advanced before its element is erased, which is the only iterator erase invalidates.
-  // Growth reallocates the slot array, so any insert that changes capacity() sets this
-  // back to end() without reading it.
-  TrackingMap::iterator tracking_drop_it_;
+  // Key to start the next drop from. Empty means begin(). A key still finds its
+  // entry after an in-place tombstone rehash, which keeps capacity the same and
+  // would invalidate a saved iterator.
+  std::string tracking_drop_next_;
 
   // CLIENT TRACKING NOLOOP: this client is not told about changes its own command made.
   uint32_t tracking_noloop_client_ = 0;
