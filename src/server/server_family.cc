@@ -3130,6 +3130,9 @@ static void MergeDbSliceStats(const DbSlice::Stats& src, Metrics* dest) {
 
   dest->events += src.events;
   dest->small_string_bytes += src.small_string_bytes;
+  dest->tracking_total_keys += src.tracking_keys;
+  dest->tracking_total_items += src.tracking_items;
+  dest->tracking_used_bytes += src.tracking_bytes;
 }
 
 void ServerFamily::ResetStat(Namespace* ns) {
@@ -3409,6 +3412,9 @@ string ServerFamily::FormatInfoMetrics(const Metrics& m, std::string_view sectio
       }
     }
     append("table_used_memory", total.table_mem_usage);
+    append("tracking_total_keys", m.tracking_total_keys);
+    append("tracking_total_items", m.tracking_total_items);
+    append("tracking_used_memory", m.tracking_used_bytes);
     append("prime_capacity", total.prime_capacity);
     append("num_entries", total.key_count);
     append("inline_keys", total.inline_keys);

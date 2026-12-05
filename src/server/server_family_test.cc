@@ -6,6 +6,8 @@
 
 #include <absl/strings/match.h>
 
+#include <limits>
+
 #include "absl/strings/str_cat.h"
 #include "base/flags.h"
 #include "base/gtest.h"
@@ -623,6 +625,120 @@ TEST_F(ServerFamilyTest, ClientTrackingExpireKey) {
   EXPECT_EQ(GetInvalidationMessage("IO0", 0).key, "C");
 }
 
+// Expiry deletes through a key view that points into the entry. The invalidation must be queued
+// before Erase, or the lookup reads freed memory and the tracking entry is left behind.
+TEST_F(ServerFamilyTest, ClientTrackingExpiredKey) {
+  Run({"HELLO", "3"});
+  Run({"CLIENT", "TRACKING", "ON"});
+
+  // Counted on IO0's thread. The heartbeat may dispatch the invalidation there.
+  auto received = [&] { return pp_->at(0)->Await([&] { return InvalidationMessagesLen("IO0"); }); };
+
+  Run({"SET", "FOO", "10", "PX", "10"});
+  Run({"GET", "FOO"});
+  AdvanceTime(20);
+
+  EXPECT_THAT(Run({"GET", "FOO"}), ArgType(RespExpr::NIL));
+  ASSERT_EQ(received(), 1u);
+  EXPECT_EQ(GetInvalidationMessage("IO0", 0).key, "FOO");
+  EXPECT_EQ(GetMetrics().tracking_total_keys, 1u);  // the miss is tracked again
+
+  // Active expiry sends the invalidation with no later command on the key.
+  Run({"SET", "BAR", "10", "PX", "10"});
+  Run({"GET", "BAR"});
+  AdvanceTime(20);
+
+  for (unsigned i = 0; i < 100 && received() < 2; ++i)
+    ThisFiber::SleepFor(chrono::milliseconds(20));
+  ASSERT_EQ(received(), 2u);
+  EXPECT_EQ(GetInvalidationMessage("IO0", 1).key, "BAR");
+}
+
+TEST_F(ServerFamilyTest, ClientTrackingEvictedKey) {
+  Run({"HELLO", "3"});
+  Run({"CLIENT", "TRACKING", "ON"});
+
+  string value(128, 'v');
+  Run({"SET", "tracked", value});
+  Run({"GET", "tracked"});
+  ASSERT_EQ(GetMetrics().tracking_total_keys, 1u);
+
+  for (unsigned i = 0; i < pp_->size(); ++i) {
+    pp_->at(i)->Await([] {
+      auto* shard = EngineShard::tlocal();
+      if (shard == nullptr)
+        return;
+      auto& db_slice = namespaces->GetDefaultNamespace().GetDbSlice(shard->shard_id());
+      db_slice.TEST_EnableCacheMode();
+      DbContext ctx;
+      ctx.db_index = 0;
+      ctx.time_now_ms = GetCurrentTimeMs();
+      db_slice.FreeMemWithEvictionStepAtomic(0, ctx, 0, std::numeric_limits<size_t>::max());
+    });
+  }
+  pp_->AwaitFiberOnAll([](ProactorBase*) {});
+
+  EXPECT_EQ(CheckedInt({"DBSIZE"}), 0);
+  EXPECT_EQ(GetMetrics().tracking_total_keys, 0u);
+  ASSERT_EQ(InvalidationMessagesLen("IO0"), 1);
+  EXPECT_EQ(GetInvalidationMessage("IO0", 0).key, "tracked");
+}
+
+TEST_F(ServerFamilyTest, ClientTrackingLoweredCapStillTracks) {
+  absl::FlagSaver saver;
+  SetTestFlag("tracking_table_max_keys", "200");
+
+  Run({"HELLO", "3"});
+  EXPECT_EQ(Run({"CLIENT", "TRACKING", "ON"}).GetString(), "OK");
+  for (int i = 0; i < 200; ++i)
+    Run({"GET", absl::StrCat("miss:", i)});
+
+  // Far more than one read will drop. The new key is still tracked. The heartbeat
+  // trims the rest, so this command does not walk the whole table.
+  SetTestFlag("tracking_table_max_keys", "8");
+  EXPECT_THAT(Run({"GET", "fresh-key"}), ArgType(RespExpr::NIL));
+
+  pp_->at(0)->Await([&] { return Run("writer", {"SET", "fresh-key", "1"}); });
+  pp_->AwaitFiberOnAll([](ProactorBase*) {});
+
+  bool found = false;
+  unsigned n = InvalidationMessagesLen("IO0");
+  for (unsigned i = 0; i < n; ++i)
+    found = found || GetInvalidationMessage("IO0", i).key == "fresh-key";
+  EXPECT_TRUE(found);
+}
+
+TEST_F(ServerFamilyTest, ClientTrackingLongKeyBytes) {
+  Run({"HELLO", "3"});
+  Run({"CLIENT", "TRACKING", "ON"});
+
+  Run({"GET", "short"});
+  size_t short_bytes = GetMetrics().tracking_used_bytes;
+  EXPECT_EQ(Run({"FLUSHALL"}).GetString(), "OK");
+
+  string long_key(64, 'k');
+  Run({"GET", long_key});
+  size_t long_bytes = GetMetrics().tracking_used_bytes;
+  EXPECT_GT(long_bytes, short_bytes);
+  EXPECT_GE(long_bytes - short_bytes, long_key.size());
+}
+
+TEST_F(ServerFamilyTest, ClientTrackingNoLoop) {
+  Run({"HELLO", "3"});
+  Run({"CLIENT", "TRACKING", "ON", "NOLOOP"});
+
+  Run({"GET", "FOO"});
+  Run({"SET", "FOO", "1"});
+  pp_->AwaitFiberOnAll([](ProactorBase*) {});
+  EXPECT_EQ(InvalidationMessagesLen("IO0"), 0);
+
+  Run({"GET", "FOO"});
+  pp_->at(0)->Await([&] { return Run("writer", {"SET", "FOO", "2"}); });
+  pp_->AwaitFiberOnAll([](ProactorBase*) {});
+  ASSERT_EQ(InvalidationMessagesLen("IO0"), 1);
+  EXPECT_EQ(GetInvalidationMessage("IO0", 0).key, "FOO");
+}
+
 TEST_F(ServerFamilyTest, ClientTrackingSelectDB) {
   Run({"HELLO", "3"});
   Run({"CLIENT", "TRACKING", "ON"});
@@ -633,6 +749,79 @@ TEST_F(ServerFamilyTest, ClientTrackingSelectDB) {
   pp_->AwaitFiberOnAll([](ProactorBase* pb) {});
   EXPECT_EQ(InvalidationMessagesLen("IO0"), 1);
   EXPECT_EQ(GetInvalidationMessage("IO0", 0).key, "C");
+}
+
+TEST_F(ServerFamilyTest, ClientTrackingTableCap) {
+  absl::FlagSaver saver;
+  constexpr unsigned kCap = 32;
+  SetTestFlag("tracking_table_max_keys", "32");
+
+  Run({"HELLO", "3"});
+  EXPECT_EQ(Run({"CLIENT", "TRACKING", "ON"}).GetString(), "OK");
+
+  for (unsigned i = 0; i < kCap * 8; ++i)
+    Run({"GET", absl::StrCat("miss:", i)});
+
+  Metrics capped = GetMetrics();
+  EXPECT_GT(capped.tracking_total_keys, 0u);
+  EXPECT_LE(capped.tracking_total_keys, kCap);
+  EXPECT_EQ(capped.tracking_total_keys, capped.tracking_total_items);
+  EXPECT_GT(capped.tracking_used_bytes, 0u);
+
+  for (unsigned i = kCap * 8; i < kCap * 16; ++i)
+    Run({"GET", absl::StrCat("miss:", i)});
+
+  Metrics still = GetMetrics();
+  EXPECT_EQ(still.tracking_total_keys, capped.tracking_total_keys);
+  EXPECT_GT(InvalidationMessagesLen("IO0"), 0u);
+
+  EXPECT_EQ(Run({"FLUSHALL"}).GetString(), "OK");
+  Metrics flushed = GetMetrics();
+  EXPECT_EQ(flushed.tracking_total_keys, 0u);
+  EXPECT_EQ(flushed.tracking_total_items, 0u);
+  EXPECT_EQ(flushed.tracking_used_bytes, 0u);
+
+  // INFO on the tracking connection is RESP3 after HELLO 3. Read it from a RESP2 connection.
+  EXPECT_THAT(Run("info", {"INFO", "MEMORY"}).GetString(),
+              AllOf(HasSubstr("tracking_total_keys:"), HasSubstr("tracking_total_items:"),
+                    HasSubstr("tracking_used_memory:")));
+}
+
+TEST_F(ServerFamilyTest, ClientTrackingEvictUnderMemoryPressure) {
+  Run({"SET", "keep", "v"});
+  Run({"HELLO", "3"});
+  EXPECT_EQ(Run({"CLIENT", "TRACKING", "ON"}).GetString(), "OK");
+
+  for (int i = 0; i < 200; ++i)
+    Run({"GET", absl::StrCat("miss:", i)});
+
+  Metrics before = GetMetrics();
+  ASSERT_GT(before.tracking_total_keys, 0u);
+  EXPECT_EQ(CheckedInt({"DBSIZE"}), 1);
+
+  uint64_t saved_limit = max_memory_limit.load();
+  max_memory_limit.store(1024);
+  atomic<size_t> freed{0};
+  for (unsigned i = 0; i < pp_->size(); ++i) {
+    pp_->at(i)->Await([&] {
+      if (auto* shard = EngineShard::tlocal()) {
+        freed.fetch_add(namespaces->GetDefaultNamespace()
+                            .GetDbSlice(shard->shard_id())
+                            .EvictTrackingTableForMemory(std::numeric_limits<size_t>::max()));
+      }
+    });
+  }
+  max_memory_limit.store(saved_limit);
+  pp_->AwaitFiberOnAll([](ProactorBase*) {});
+
+  Metrics after = GetMetrics();
+  EXPECT_LT(after.tracking_total_keys, before.tracking_total_keys);
+  EXPECT_EQ(CheckedInt({"DBSIZE"}), 1);
+  EXPECT_EQ(Run({"GET", "keep"}).GetString(), "v");
+
+  // Key heaps and connection sets, not a share of the slot array that erase keeps.
+  EXPECT_GT(freed.load(), 0u);
+  EXPECT_LE(freed.load(), before.tracking_used_bytes);
 }
 
 TEST_F(ServerFamilyTest, ClientTrackingNonTransactionalBug) {
@@ -656,6 +845,11 @@ TEST_F(ServerFamilyTest, ClientTrackingLuaBug) {
   Run({"EVAL", eval, "2", "foo", "oof"});
   Run({"PING"});
   EXPECT_EQ(InvalidationMessagesLen("IO0"), 3);
+
+  // EVAL_RO tracks the keys its commands read, not the script text.
+  EXPECT_EQ(Run({"EVAL_RO", "return redis.call('get', KEYS[1])", "1", "foo"}), "bar");
+  Run({"SET", "foo", "baz"});
+  EXPECT_EQ(InvalidationMessagesLen("IO0"), 4);
 }
 
 TEST_F(ServerFamilyTest, ConfigNormalization) {

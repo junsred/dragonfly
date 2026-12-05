@@ -21,6 +21,10 @@
 #include "util/fibers/fibers.h"
 #include "util/fibers/synchronization.h"
 
+namespace util::fb2::detail {
+class FiberInterface;
+}
+
 namespace dfly {
 
 namespace cluster {
@@ -211,6 +215,11 @@ class DbSlice {
     std::vector<DbStats> db_stats;
     SliceEvents events;
     size_t small_string_bytes = 0;
+
+    // Client-tracking table (CLIENT TRACKING), summed by the caller across shards.
+    size_t tracking_keys = 0;
+    size_t tracking_items = 0;
+    size_t tracking_bytes = 0;
   };
 
   using Context = DbContext;
@@ -442,6 +451,24 @@ class DbSlice {
                                                             size_t starting_segment_id,
                                                             size_t increase_goal_bytes);
 
+  // Invalidates and drops client-tracking entries while this shard is over the memory
+  // limit. Only entries above the per-shard tracking budget are removed, so a full
+  // tracking table cannot force eviction of every data key. Returns an estimate of the
+  // key-string heap and connection-set bytes just dropped, plus any slot-array bytes a
+  // shrink actually released. The slot array itself is not counted until it is freed.
+  size_t EvictTrackingTableForMemory(size_t goal_bytes);
+
+  // Dispatches queued tracking invalidations without waiting. Active expiry uses this so
+  // clients hear about expired keys without a later command on the shard.
+  void SendQueuedInvalidationMessagesAsync();
+
+  // While a CLIENT TRACKING NOLOOP client runs a command, its own changes do not notify it.
+  void SetTrackingNoLoopClient(uint32_t client_id);
+
+  // Invalidates and drops entries until this shard is within its share of
+  // tracking_table_max_keys. At most a few thousand entries per call.
+  void TrimTrackingTableToLimit();
+
   int32_t GetNextSegmentForEviction(int32_t segment_id, DbIndex db_ind) const;
 
   const DbTableArray& databases() const {
@@ -495,10 +522,10 @@ class DbSlice {
     expire_allowed_ = is_allowed;
   }
 
-  // Track keys for the client represented by the the weak reference to its connection.
-  void TrackKey(const facade::ConnectionRef& conn_ref, std::string_view key) {
-    client_tracking_map_[key].insert(conn_ref);
-  }
+  // Track keys for the client represented by the weak reference to its connection.
+  // Enforces tracking_table_max_keys (Redis tracking-table-max-keys): when the
+  // per-shard share of that cap is exceeded, older entries are invalidated and dropped.
+  void TrackKey(const facade::ConnectionRef& conn_ref, std::string_view key);
 
   // Does not check for non supported events. Callers must parse the string and reject it
   // if it's not empty and not EX.
@@ -558,9 +585,25 @@ class DbSlice {
   void PerformDeletionAtomic(const Iterator& del_it, DbTable* table, bool async = false);
 
   // Queues invalidation message to the clients that are tracking the change to a key.
-  void QueueInvalidationTrackingMessageAtomic(std::string_view key);
+  // Returns false if the key was not tracked.
+  bool QueueInvalidationTrackingMessageAtomic(std::string_view key);
   void SendQueuedInvalidationMessages();
-  void SendQueuedInvalidationMessagesAsync();
+
+  // Per-shard share of --tracking_table_max_keys. SIZE_MAX means unlimited. A zero share
+  // means this shard tracks nothing.
+  size_t TrackingShardLimit() const;
+
+  // Invalidates and erases one tracking entry, continuing from the previous victim.
+  // Returns false if the map is empty. When freed_estimate is set, adds the key's
+  // string heap and the connection set's own array. Not the parent table's slots.
+  bool DropOneTrackingEntry(size_t* freed_estimate = nullptr);
+
+  // rehash(0) always rebuilds the table. Only do that once most slots are empty.
+  void MaybeShrinkTrackingTable();
+
+  static size_t StdStringHeapBytes(const std::string& s);
+
+  void ClearClientTrackingMap();
 
   void CreateDb(DbIndex index);
 
@@ -674,7 +717,56 @@ class DbSlice {
       absl::flat_hash_map<std::string, ConnectionHashSet,
                           absl::container_internal::hash_default_hash<std::string>,
                           absl::container_internal::hash_default_eq<std::string>, AllocatorType>;
+
+  // Forwards to the shard heap and counts bytes so tracking memory can be capped and reported.
+  class TrackingMemoryResource final : public PMR_NS::memory_resource {
+   public:
+    explicit TrackingMemoryResource(PMR_NS::memory_resource* upstream) : upstream_(upstream) {
+    }
+
+    size_t used() const {
+      return used_;
+    }
+
+   private:
+    void* do_allocate(std::size_t bytes, std::size_t alignment) final {
+      void* ptr = upstream_->allocate(bytes, alignment);
+      used_ += bytes;
+      return ptr;
+    }
+
+    void do_deallocate(void* ptr, std::size_t bytes, std::size_t alignment) final {
+      upstream_->deallocate(ptr, bytes, alignment);
+      used_ -= bytes;
+    }
+
+    bool do_is_equal(const PMR_NS::memory_resource& other) const noexcept final {
+      return this == &other;
+    }
+
+    PMR_NS::memory_resource* upstream_;
+    size_t used_ = 0;
+  };
+
+  TrackingMemoryResource tracking_mr_;
+
+  // Sum of connection-set sizes in client_tracking_map_ (not pending invalidations).
+  size_t tracking_items_ = 0;
+
+  // Heap bytes of std::string keys longer than the 15-byte SSO buffer. Those allocations
+  // do not go through tracking_mr_.
+  size_t tracking_string_heap_ = 0;
+
   TrackingMap client_tracking_map_, pending_send_map_;
+
+  // Key to start the next drop from. Empty means begin(). A key still finds its
+  // entry after an in-place tombstone rehash, which keeps capacity the same and
+  // would invalidate a saved iterator.
+  std::string tracking_drop_next_;
+
+  // CLIENT TRACKING NOLOOP: this client is not told about changes its own command made.
+  uint32_t tracking_noloop_client_ = 0;
+  util::fb2::detail::FiberInterface* tracking_noloop_fiber_ = nullptr;
 
   void SendQueuedInvalidationMessagesCb(const TrackingMap& track_map, unsigned idx) const;
 
