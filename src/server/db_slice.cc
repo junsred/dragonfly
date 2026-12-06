@@ -61,7 +61,7 @@ ABSL_FLAG(bool, journal_omit_redundant_writes, true,
           "the serialization loop. Reduces full sync overhead");
 
 // Redis-compatible. 0 means unlimited. The limit is split across shards.
-ABSL_FLAG(uint64_t, tracking_table_max_keys, 1000000,
+ABSL_FLAG(uint64_t, tracking_table_max_keys, 1500000,
           "Maximum number of keys remembered for CLIENT TRACKING (Redis "
           "tracking-table-max-keys). When exceeded, entries are invalidated and dropped. "
           "0 means unlimited.");

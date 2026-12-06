@@ -1,0 +1,157 @@
+diff --git a/src/prim/unix/prim.c b/src/prim/unix/prim.c
+index 650aa65..aa41a78 100644
+--- a/src/prim/unix/prim.c
++++ b/src/prim/unix/prim.c
+@@ -182,12 +182,100 @@ void _mi_prim_mem_init( mi_os_mem_config_t* config )
+ }
+ 
+ 
++//---------------------------------------------
++// THP aware purging
++//
++// With THP in `madvise` mode the regions advised with MADV_HUGEPAGE are backed by 2MiB huge
++// pages. Purging part of such a block only splits the huge page mapping: the huge page stays
++// charged to the process until memory reclaim splits it, and khugepaged (with the default
++// `max_ptes_none` of 511) collapses the block back into a full huge page. Purged memory then
++// never leaves the process.
++// For a partially purged block we drop the huge page advice so khugepaged skips it, and apply
++// MADV_COLD to it, which splits the partially mapped huge page so the purged pages are freed
++// right away. Fully purged blocks get the huge page advice back.
++// Set MIMALLOC_THP_PURGE_SPLIT=0 to disable.
++//---------------------------------------------
++
++#if defined(__linux__) && defined(MADV_HUGEPAGE) && defined(MADV_NOHUGEPAGE)
++#define MI_THP_PURGE_SPLIT 1
++#ifndef MADV_COLD
++#define MADV_COLD 20
++#endif
++#define MI_THP_RANGES_MAX 256
++
++typedef struct mi_thp_range_s {
++  _Atomic(uintptr_t) start;   // 0 when the slot is free
++  _Atomic(uintptr_t) end;     // 0 while the slot is free or being written
++} mi_thp_range_t;
++
++static mi_thp_range_t mi_thp_ranges[MI_THP_RANGES_MAX];
++static _Atomic(size_t) mi_thp_purge_split = MI_ATOMIC_VAR_INIT(2);  // 2: not read from the environment yet
++
++static bool mi_thp_purge_split_enabled(void) {
++  size_t enabled = mi_atomic_load_relaxed(&mi_thp_purge_split);
++  if (enabled == 2) {
++    char buf[8];
++    enabled = (_mi_prim_getenv("MIMALLOC_THP_PURGE_SPLIT", buf, sizeof(buf)) && buf[0] == '0') ? 0 : 1;
++    mi_atomic_store_relaxed(&mi_thp_purge_split, enabled);
++  }
++  return (enabled == 1);
++}
++
++static void mi_thp_range_add(void* p, size_t size) {
++  for (size_t i = 0; i < MI_THP_RANGES_MAX; i++) {
++    uintptr_t expected = 0;
++    if (mi_atomic_cas_strong_acq_rel(&mi_thp_ranges[i].start, &expected, (uintptr_t)p)) {
++      mi_atomic_store_release(&mi_thp_ranges[i].end, (uintptr_t)p + size);
++      return;
++    }
++  }
++}
++
++static void mi_thp_range_remove(void* p, size_t size) {
++  const uintptr_t s = (uintptr_t)p;
++  const uintptr_t e = s + size;
++  for (size_t i = 0; i < MI_THP_RANGES_MAX; i++) {
++    const uintptr_t re = mi_atomic_load_acquire(&mi_thp_ranges[i].end);
++    if (re == 0) continue;
++    const uintptr_t rs = mi_atomic_load_acquire(&mi_thp_ranges[i].start);
++    if (rs < e && s < re) {
++      mi_atomic_store_release(&mi_thp_ranges[i].end, (uintptr_t)0);
++      mi_atomic_store_release(&mi_thp_ranges[i].start, (uintptr_t)0);
++    }
++  }
++}
++
++static bool mi_thp_range_find(uintptr_t s, uintptr_t e, uintptr_t* range_start, uintptr_t* range_end) {
++  for (size_t i = 0; i < MI_THP_RANGES_MAX; i++) {
++    const uintptr_t re = mi_atomic_load_acquire(&mi_thp_ranges[i].end);
++    if (re == 0) continue;
++    const uintptr_t rs = mi_atomic_load_acquire(&mi_thp_ranges[i].start);
++    if (rs <= s && e <= re && mi_atomic_load_acquire(&mi_thp_ranges[i].end) == re) {
++      *range_start = rs;
++      *range_end = re;
++      return true;
++    }
++  }
++  return false;
++}
++
++static void mi_thp_block_advise(uintptr_t block, uintptr_t range_start, uintptr_t range_end, int advice) {
++  if (block != 0 && block >= range_start && block + MI_UNIX_LARGE_PAGE_SIZE <= range_end) {
++    (void)madvise((void*)block, MI_UNIX_LARGE_PAGE_SIZE, advice);
++  }
++}
++#endif
++
++
+ //---------------------------------------------
+ // free
+ //---------------------------------------------
+ 
+ int _mi_prim_free(void* addr, size_t size ) {
+   if (size==0) return 0;
++  #if defined(MI_THP_PURGE_SPLIT)
++  mi_thp_range_remove(addr, size);
++  #endif
+   bool err = (munmap(addr, size) == -1);
+   return (err ? errno : 0);
+ }
+@@ -365,6 +453,9 @@ static void* unix_mmap(void* addr, size_t size, size_t try_alignment, int protec
+       if (allow_large && _mi_os_use_large_page(size, try_alignment)) {
+         if (unix_madvise(p, size, MADV_HUGEPAGE) == 0) {
+           // *is_large = true; // possibly
++          #if defined(MI_THP_PURGE_SPLIT)
++          mi_thp_range_add(p, size);
++          #endif
+         };
+       }
+       #elif defined(__sun)
+@@ -439,6 +530,23 @@ int _mi_prim_reuse(void* start, size_t size) {
+ 
+ int _mi_prim_decommit(void* start, size_t size, bool* needs_recommit) {
+   int err = 0;
++  #if defined(MI_THP_PURGE_SPLIT)
++  const uintptr_t s = (uintptr_t)start;
++  const uintptr_t e = s + size;
++  uintptr_t range_start = 0;
++  uintptr_t range_end = 0;
++  uintptr_t head = 0;  // partially purged huge page blocks at either end of the range
++  uintptr_t tail = 0;
++  const bool thp = (size > 0 && mi_thp_purge_split_enabled() && mi_thp_range_find(s, e, &range_start, &range_end));
++  if (thp) {
++    const uintptr_t first = _mi_align_down(s, MI_UNIX_LARGE_PAGE_SIZE);
++    const uintptr_t last = _mi_align_down(e - 1, MI_UNIX_LARGE_PAGE_SIZE);
++    if (first != s) { head = first; }
++    if (_mi_align_down(e, MI_UNIX_LARGE_PAGE_SIZE) != e && last != head) { tail = last; }
++    mi_thp_block_advise(head, range_start, range_end, MADV_NOHUGEPAGE);
++    mi_thp_block_advise(tail, range_start, range_end, MADV_NOHUGEPAGE);
++  }
++  #endif
+   #if defined(__APPLE__) && defined(MADV_FREE_REUSABLE)
+     // decommit on macOS: use MADV_FREE_REUSABLE as it does immediate rss accounting (issue #1097)
+     err = unix_madvise(start, size, MADV_FREE_REUSABLE);
+@@ -447,6 +555,17 @@ int _mi_prim_decommit(void* start, size_t size, bool* needs_recommit) {
+     // decommit: use MADV_DONTNEED as it decreases rss immediately (unlike MADV_FREE)
+     err = unix_madvise(start, size, MADV_DONTNEED);
+   #endif  
++  #if defined(MI_THP_PURGE_SPLIT)
++  if (thp) {
++    mi_thp_block_advise(head, range_start, range_end, MADV_COLD);
++    mi_thp_block_advise(tail, range_start, range_end, MADV_COLD);
++    const uintptr_t full_start = _mi_align_up(s, MI_UNIX_LARGE_PAGE_SIZE);
++    const uintptr_t full_end = _mi_align_down(e, MI_UNIX_LARGE_PAGE_SIZE);
++    if (full_start < full_end) {
++      (void)madvise((void*)full_start, full_end - full_start, MADV_HUGEPAGE);
++    }
++  }
++  #endif
+   #if !MI_DEBUG && MI_SECURE<=2
+     *needs_recommit = false;
+   #else
